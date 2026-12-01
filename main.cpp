@@ -3795,7 +3795,8 @@ static void netApplyBody(Bot& r, const NetBody& s) {
     r.aimPitch = s.aim;
     r.reloadProg = s.reload ? (float)(s.reload - 1) / 254.0f : -1.0f;
     r.hp = s.hp;
-    if (s.dead && !r.dead) r.fall = 0.0f;
+    if (s.dead && !r.dead) r.fall = 0.0f;                // acabou de ser eliminado: comeca a cair
+    if (!s.dead) { r.fall = 0.0f; }                       // vivo (renasceu): em pe de novo, senao ficaria deitado a partida toda
     r.dead = s.dead != 0;
 }
 
@@ -6441,6 +6442,30 @@ static void runSimTest(const std::string& path, HDC hdc, const Font& big, const 
             hostFlagsUpdate(0.1f);
             hostFlagsUpdate(0.1f);
             step("com a bandeira de volta, a captura vale", g_caps[0] == 2 && g_flag[0].state == FL_HOME && g_flag[1].state == FL_HOME);
+
+            // outro jogador eliminado e que renasce (duas vezes): cai ao morrer e tem que voltar a ficar em pe
+            {
+                Bot& rp = g_rp[1];
+                rp = Bot();
+                rp.present = true;
+                NetBody nb;
+                memset(&nb, 0, sizeof(nb));
+                nb.x = 30.0f; nb.z = 3.0f; nb.hp = MAX_HP; nb.arm = 1.0f; nb.team = 1; nb.match = (unsigned char)g_matchId;
+                netApplyBody(rp, nb);
+                for (int life = 1; life <= 2; ++life) {
+                    nb.hp = 0; nb.dead = 1;                                  // elimina
+                    netApplyBody(rp, nb);
+                    for (int k = 0; k < 90; ++k) remoteUpdate(rp, 1.0f / 60.0f);
+                    char what[64];
+                    snprintf(what, sizeof(what), "outro jogador cai ao ser eliminado (%da vez)", life);
+                    step(what, rp.dead && rp.fall > 0.99f);
+                    nb.hp = MAX_HP; nb.dead = 0;                             // renasce
+                    netApplyBody(rp, nb);
+                    for (int k = 0; k < 90; ++k) remoteUpdate(rp, 1.0f / 60.0f);
+                    snprintf(what, sizeof(what), "outro jogador levanta ao renascer (%da vez)", life);
+                    step(what, !rp.dead && rp.fall < 0.01f);
+                }
+            }
             fprintf(f, "\n");
         }
         for (int i = 0; i < MAX_PLAYERS; ++i) g_rp[i] = Bot();
@@ -6532,6 +6557,9 @@ static void runNetTest(bool host, const std::string& path, HDC hdc, const Font& 
     bool loggedJoin = false, prevDead = true, snapped = false;
     float lastFeed = -1.0f;
     size_t prevProj = 0;
+    float lyingT[MAX_PLAYERS] = { 0 };
+    bool lyingLogged[MAX_PLAYERS] = { false }, wasDead[MAX_PLAYERS] = { false };
+    int lyingCount = 0, deathsSeen = 0;
     GameState prevState = g_state;
     while (t < (g_mode == MODE_CTF ? 300.0f : 170.0f)) {
         Sleep(10);
@@ -6586,6 +6614,14 @@ static void runNetTest(bool host, const std::string& path, HDC hdc, const Font& 
             if (g_feed[i].t > lastFeed) { fprintf(f, "t=%6.2f  >> %s\n", t, g_feed[i].text.c_str()); lastFeed = g_feed[i].t; }
 
         netSyncState();
+        for (int i = 0; i < MAX_PLAYERS; ++i) {             // deitado (fall alto) com o jogador vivo ha mais de 1 s = o defeito
+            const Bot& r = g_rp[i];
+            if (i == g_myId || !r.present || !r.active) { lyingT[i] = 0.0f; continue; }
+            if (!r.dead && r.fall > 0.5f) lyingT[i] += dt; else lyingT[i] = 0.0f;
+            if (lyingT[i] > 1.0f && !lyingLogged[i]) { lyingLogged[i] = true; ++lyingCount; fprintf(f, "t=%6.2f ERRO: %s esta vivo mas deitado (queda %.2f)\n", t, r.name.c_str(), r.fall); }
+            if (r.dead && !wasDead[i]) ++deathsSeen;
+            wasDead[i] = r.dead;
+        }
         if (g_state == STATE_PLAY && prevState != STATE_PLAY) {
             if (tPlay < 0.0f) tPlay = t;
             prevDead = true;                            // acabou de nascer: vai para a fila de teste
@@ -6666,6 +6702,7 @@ static void runNetTest(bool host, const std::string& path, HDC hdc, const Font& 
                     host ? 0 : (int)g_hostLink.outbox.size());
         }
     }
+    fprintf(f, "quedas vistas: %d; jogadores vivos mas deitados: %d\n", deathsSeen, lyingCount);
     fprintf(f, "resumo: tiros dos outros vistos %d, levei %d tiros, acertos de companheiro ignorados %d, placar: %s\n",
             shotsSeen, hitsTaken, g_teamHits, scoreLine().c_str());
     g_keys['A'] = g_keys['D'] = g_keys[VK_LBUTTON] = false;
